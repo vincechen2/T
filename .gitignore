@@ -1,0 +1,4 @@
+*
+!.gitignore
+!generate_schedule.py
+!full_schedule_v2.xlsx
