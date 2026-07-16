@@ -13,16 +13,34 @@ Usage:
 
 Output:
     schedule_YYYY-MM-DD_to_YYYY-MM-DD.xlsx  in the same directory as this script
+
+Scheduling model (CP-SAT, one joint solve per day):
+    Hard constraints
+      - capability: only Role Coverage / Can-Also-Fill roles
+      - availability: day off blocks work unless an Overtime signup unlocks it
+      - at most 1 FT role + 1 PT role per person per day; the pair's actual
+        shift times must not overlap (Shift Times tab)
+      - holding 2 roles requires a same-day OT signup whose declared type
+        allows the PT add-on (PT or FT/PT)
+      - no downgrade: a Full Time employee is never given a PT-only day
+        (PT allowed only stacked on top of an FT role); their own off-day
+        OT signup declaring PT is the one exception
+    Soft objective (strict priority tiers, high to low)
+      1. fill every role
+      2. every native (non-OFF/PTO) employee gets at least one role
+      3. avoid using OT (off-day shifts / stacked second shifts)
+      4. avoid pushing anyone past 40 paid hours per week
+      5. prefer priority holder > backups (in order) > general pool
 """
 
 import argparse
+import re
 import sys
 from datetime import date, timedelta
 from pathlib import Path
 
 from openpyxl import load_workbook, Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-from openpyxl.formatting.rule import FormulaRule
 from openpyxl.utils import get_column_letter
 
 # ── CLI args ───────────────────────────────────────────────────
@@ -91,7 +109,7 @@ C_PURPLE="7C3AED"; C_LPURP="EDE9FE"; C_AMBER="D97706"; C_LAMBER="FEF3C7"
 C_GREEN="059669"; C_LGREEN="D1FAE5"; C_RED="DC2626"; C_LRED="FEE2E2"
 C_ORANGE="EA580C"; C_GRAY1="F9FAFB"; C_GRAY2="F3F4F6"; C_GRAY3="E5E7EB"
 C_GRAY4="9CA3AF"; C_WHITE="FFFFFF"; C_BLACK="111827"
-C_DRED="EF4444"     # unassigned — darker red, meant to stand out as a real problem
+C_DRED="EF4444"     # unassigned / no-shift — darker red, a real problem to fix
 C_OT_BG="FECACA"    # overtime — lighter red, visible but calmer than unassigned
 C_OT_FG="B91C1C"
 WEEK_COLORS = [C_BLUE, C_TEAL, C_PURPLE, C_ORANGE]
@@ -190,6 +208,45 @@ for role in ROLES:
     else:
         role_shift_type[role] = "PT" if role in PT_ROLES else "FT"
 
+FT_ROLES_L = [r for r in ROLES if role_shift_type[r] == "FT"]
+PT_ROLES_L = [r for r in ROLES if role_shift_type[r] == "PT"]
+
+# ── Parse shift times into minutes + FT/PT compatibility table ──
+def parse_time_str(s):
+    """'5:00 AM' / '12:30 PM' -> minutes since midnight, or None."""
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*(AM|PM)\s*$", str(s).upper().replace(".", ""))
+    if not m:
+        return None
+    h, mi, ap = int(m.group(1)), int(m.group(2)), m.group(3)
+    if ap == "PM" and h != 12: h += 12
+    if ap == "AM" and h == 12: h = 0
+    return h * 60 + mi
+
+DEFAULT_INTERVAL = {"FT": (6*60, 14*60+30), "PT": (16*60+30, 20*60+30)}
+role_interval = {}   # role -> (start_min, end_min)
+for role in ROLES:
+    start = end = None
+    if role in shift_times:
+        start = parse_time_str(shift_times[role][1])
+        end   = parse_time_str(shift_times[role][2])
+    if start is None or end is None:
+        start, end = DEFAULT_INTERVAL[role_shift_type[role]]
+        print(f"  ⚠  [{role}] missing/unparseable shift times — assuming "
+              f"{start//60:02d}:{start%60:02d}–{end//60:02d}:{end%60:02d}")
+    role_interval[role] = (start, end)
+
+# ft_pt_compatible[(ft_role, pt_role)] = True when the two shifts don't overlap,
+# i.e. one person can work both on the same day
+ft_pt_compatible = {}
+for rf in FT_ROLES_L:
+    fs, fe = role_interval[rf]
+    for rp in PT_ROLES_L:
+        ps, pe = role_interval[rp]
+        ft_pt_compatible[(rf, rp)] = not (fs < pe and ps < fe)
+
+n_compat = sum(1 for v in ft_pt_compatible.values() if v)
+print(f"   ✓  Shift-time compatibility: {n_compat}/{len(ft_pt_compatible)} FT+PT pairs can stack")
+
 # ── Paid hours per shift ─────────────────────────────────────────
 FT_SHIFT_HOURS = 8.5
 PT_SHIFT_HOURS = 4.0
@@ -197,6 +254,9 @@ WEEKLY_HOURS_CAP = 40.0
 
 def role_hours(role):
     return FT_SHIFT_HOURS if role_shift_type.get(role) == "FT" else PT_SHIFT_HOURS
+
+def role_tenths(role):  # integer tenths-of-hours for the CP-SAT model
+    return int(round(role_hours(role) * 10))
 
 # ── Read Role Coverage (ordered designated backups per role) ───
 role_backups = {}  # role -> [name1, name2, ...] in priority order
@@ -220,8 +280,7 @@ for emp in employees:
     emp["priority"] = emp_primary.get(emp["name"])
 
 # ── Read Overtime signups ──────────────────────────────────────
-overtime_signups = {}  # day_idx -> [emp_name, ...]
-ot_assignments   = set()  # (day_idx, emp_name) — filled after post-processing
+ot_signup = {}   # (day_idx, emp_name) -> declared type "FT" | "PT" | "FT/PT"
 
 if "Overtime" in wb_src.sheetnames:
     ot_ws = wb_src["Overtime"]
@@ -233,10 +292,10 @@ if "Overtime" in wb_src.sheetnames:
         for d in range(DAYS):
             val = ot_ws.cell(row=row_idx, column=2 + d).value
             if val and str(val).strip().upper() in ("FT", "PT", "FT/PT"):
-                overtime_signups.setdefault(d, []).append((name, str(val).strip().upper()))
-    total_ot = sum(len(v) for v in overtime_signups.values())
-    if total_ot:
-        print(f"   ✓  Loaded {total_ot} overtime signup(s) across {len(overtime_signups)} day(s)")
+                ot_signup[(d, name)] = str(val).strip().upper()
+    if ot_signup:
+        n_days = len({d for d, _ in ot_signup})
+        print(f"   ✓  Loaded {len(ot_signup)} overtime signup(s) across {n_days} day(s)")
 
 # ═══════════════════════════════════════════════════════════════
 # STEP 2 — VALIDATE INPUT DATA
@@ -254,6 +313,20 @@ for emp in employees:
     if not emp["priority"] and not emp["capable"]:
         warnings.append(f"  ⚠  [{emp['name']}] Not listed in Role Coverage and has no Can Also Fill — will never be assigned")
 
+    # A Full Time employee whose every capable role is PT can never work a
+    # native day (hard no-downgrade rule forbids a PT-only day for FT staff)
+    if emp["is_ft"]:
+        reachable = set()
+        if emp["priority"]:
+            reachable.add(emp["priority"])
+        for role, names in role_backups.items():
+            if emp["name"] in names:
+                reachable.add(role)
+        reachable |= emp["capable"]
+        if reachable and all(role_shift_type[r] == "PT" for r in reachable):
+            warnings.append(f"  ⚠  [{emp['name']}] Full Time but only capable of PT roles — "
+                            f"the no-downgrade rule blocks all native-day work")
+
 if warnings:
     print("\n".join(warnings))
     print(f"\n   {len(warnings)} warning(s) — continuing anyway. Fix these in Employee Setup for best results.\n")
@@ -261,85 +334,176 @@ else:
     print("   ✓  All constraints look good")
 
 # ═══════════════════════════════════════════════════════════════
-# STEP 3 — GENERATE SCHEDULE
+# STEP 3 — GENERATE SCHEDULE  (CP-SAT, one joint solve per day)
 # schedule[day_idx][role] = employee_name | None
 # ═══════════════════════════════════════════════════════════════
-print("\n⚙️   Generating schedule (Hungarian algorithm / bipartite matching)…")
+print("\n⚙️   Generating schedule (CP-SAT joint optimization, one solve per day)…")
 
 try:
-    import numpy as np
-    from scipy.optimize import linear_sum_assignment
+    from ortools.sat.python import cp_model
 except ImportError:
-    sys.exit("❌  scipy/numpy not installed.  Run: pip install scipy numpy")
+    sys.exit("❌  OR-Tools not installed.  Run: pip install ortools")
 
-# Build priority_holder from Role Coverage position 0 (used in STEP 4 for output coloring)
-emp_lookup    = {emp["name"]: emp for emp in employees}
-priority_holder = {}  # role -> emp dict
+emp_lookup      = {emp["name"]: emp for emp in employees}
+priority_holder = {}  # role -> emp dict (for output coloring)
 for role, names in role_backups.items():
     if names and names[0] in emp_lookup:
         priority_holder[role] = emp_lookup[names[0]]
 
-INFEASIBLE = 1_000_000  # sentinel: this (employee, role) pair cannot be used
-
-def ot_cost(emp, role, ot_type):
-    """Cost for OT assignment. FT/PT must match role shift type unless ot_type is 'FT/PT'."""
-    if ot_type != "FT/PT" and role_shift_type.get(role) != ot_type:
-        return INFEASIBLE
+def fill_cost(emp, role):
+    """Tier-5 preference cost, or None if the employee can't do the role.
+       0 = primary, 1,2,3… = backup position, 100 = general pool."""
     if role in role_backups and emp["name"] in role_backups[role]:
         return role_backups[role].index(emp["name"])
     if role in emp["capable"]:
         return 100
-    return INFEASIBLE
+    return None
 
-def assignment_cost(emp, role, day_idx):
-    """
-    Cost of assigning emp to role on day_idx.
-      0, 1, 2… — Role Coverage positions (0 = primary, 1 = first backup…)
-      100      — general pool (Can Also Fill), always worse than any RC position
-      INFEASIBLE — unavailable or not capable
-    """
-    if day_idx in emp["days_off"]:
-        return INFEASIBLE
-    if role in WEEKEND_CLOSED_ROLES and is_weekend(day_idx):
-        return INFEASIBLE
-
-    if role in role_backups and emp["name"] in role_backups[role]:
-        return role_backups[role].index(emp["name"])  # pos 0→0, 1→1, 2→2…
-    if role in emp["capable"]:
-        return 100
-    return INFEASIBLE
+# Objective tier weights. Each tier's single unit outweighs the maximum
+# possible total of all tiers below it (see dominance notes), so the solve
+# behaves lexicographically: coverage > native-gets-shift > avoid OT >
+# avoid 40h+ > fill preference.
+W_FILL      = 1                  # tier 5: max total ≈ 100 × 94 slots ≈ 1e4
+W_OVER40    = 10_000             # tier 4 per tenth-hour: max ≈ 125×52×1e4 ≈ 6.5e7
+W_OT        = 1_000_000_000      # tier 3 per OT unit:   max ≈ 2×52×1e9 ≈ 1e11
+W_SHIFTLESS = 10**12             # tier 2 per idle native: max ≈ 52×1e12 ≈ 5e13
+W_UNFILLED  = 10**15             # tier 1 per open role
 
 schedule         = [{role: None for role in ROLES} for _ in range(DAYS)]
-assigned         = [{} for _ in range(DAYS)]
-unassigned_roles = []
-
-n_emp   = len(employees)
-n_roles = len(ROLES)
+emp_day_roles    = {emp["name"]: {d: [] for d in range(DAYS)} for emp in employees}
+unassigned_roles = []   # (day_idx, role)
+shiftless_days   = []   # (day_idx, emp_name) — native but received no role
+ot_marks         = set()  # (day_idx, emp_name, role) — render as overtime
+weekly_hours     = {emp["name"]: [0.0] * WEEKS for emp in employees}
 
 for day_idx in range(DAYS):
-    # ── Build cost matrix: rows = employees, cols = roles ────────
-    cost = np.empty((n_emp, n_roles))
-    for ei, emp in enumerate(employees):
-        for ri, role in enumerate(ROLES):
-            cost[ei, ri] = assignment_cost(emp, role, day_idx)
+    w = day_idx // 7
+    open_roles = [r for r in ROLES
+                  if not (r in WEEKEND_CLOSED_ROLES and is_weekend(day_idx))]
 
-    # ── Hungarian algorithm: finds global-optimal min-cost assignment ─
-    # With 60 employees and 46 roles every role gets exactly one employee.
-    row_ind, col_ind = linear_sum_assignment(cost)
+    model = cp_model.CpModel()
+    x = {}          # (name, role) -> BoolVar
+    obj_terms = []
 
-    assigned_role_indices = set()
-    for ei, ri in zip(row_ind, col_ind):
-        if cost[ei, ri] >= INFEASIBLE:
-            continue                        # no feasible employee for this role
-        emp  = employees[ei]
-        role = ROLES[ri]
-        schedule[day_idx][role]        = emp["name"]
-        assigned[day_idx][emp["name"]] = role
-        assigned_role_indices.add(ri)
+    for emp in employees:
+        name   = emp["name"]
+        native = day_idx not in emp["days_off"]
+        ot     = ot_signup.get((day_idx, name))       # None | FT | PT | FT/PT
 
-    # ── Any role not feasibly covered → mark UNASSIGNED ─────────
-    for ri, role in enumerate(ROLES):
-        if ri not in assigned_role_indices:
+        if not native and not ot:
+            continue                                   # fully unavailable
+
+        for role in open_roles:
+            cost = fill_cost(emp, role)
+            if cost is None:
+                continue
+            if not native:
+                # off-day OT: declared type gates which roles are reachable
+                if ot != "FT/PT" and role_shift_type[role] != ot:
+                    continue
+            x[(name, role)] = model.NewBoolVar(f"x_{name}_{role}")
+            obj_terms.append(W_FILL * cost * x[(name, role)])
+
+        my_ft = [x[(name, r)] for r in open_roles
+                 if (name, r) in x and role_shift_type[r] == "FT"]
+        my_pt = [x[(name, r)] for r in open_roles
+                 if (name, r) in x and role_shift_type[r] == "PT"]
+        my_all = my_ft + my_pt
+        if not my_all:
+            continue
+
+        # ≤1 FT role and ≤1 PT role per person per day (never FT+FT / PT+PT)
+        if len(my_ft) > 1: model.Add(sum(my_ft) <= 1)
+        if len(my_pt) > 1: model.Add(sum(my_pt) <= 1)
+
+        # FT+PT stack only when the two shifts' times don't overlap
+        for rf in open_roles:
+            if (name, rf) not in x or role_shift_type[rf] != "FT":
+                continue
+            for rp in open_roles:
+                if (name, rp) not in x or role_shift_type[rp] != "PT":
+                    continue
+                if not ft_pt_compatible[(rf, rp)]:
+                    model.Add(x[(name, rf)] + x[(name, rp)] <= 1)
+
+        # How many roles may this person hold today?
+        #   native + OT declaring PT or FT/PT → 2 (FT base + PT add-on)
+        #   anything else                     → 1
+        can_stack = native and ot in ("PT", "FT/PT")
+        if not can_stack:
+            model.Add(sum(my_all) <= 1)
+
+        # Hard no-downgrade: a Full Time employee never works a PT-only day.
+        # (Off-day OT is exempt — declaring PT there is an explicit signup.)
+        if native and emp["is_ft"] and my_pt:
+            model.Add(sum(my_pt) <= sum(my_ft))
+
+        if native:
+            # Tier 2: native employee left with zero roles
+            z = model.NewBoolVar(f"idle_{name}")
+            model.Add(sum(my_all) + z >= 1)
+            obj_terms.append(W_SHIFTLESS * z)
+
+            # Tier 3: the stacked second role is the OT unit on a native day
+            if can_stack:
+                extra = model.NewBoolVar(f"extra_{name}")
+                model.Add(sum(my_all) - 1 <= extra)
+                obj_terms.append(W_OT * extra)
+        else:
+            # Tier 3: every off-day assignment is an OT unit
+            obj_terms.append(W_OT * sum(my_all))
+
+        # Tier 4: tenth-hours past the 40h weekly cap
+        prior_t = int(round(weekly_hours[name][w] * 10))
+        today_t = sum(role_tenths(r) * x[(name, r)] for r in open_roles
+                      if (name, r) in x)
+        over = model.NewIntVar(0, 2000, f"over_{name}")
+        model.Add(over >= prior_t + today_t - int(WEEKLY_HOURS_CAP * 10))
+        obj_terms.append(W_OVER40 * over)
+
+    # Tier 1: role coverage — every open role wants exactly one person
+    for role in open_roles:
+        takers = [x[(e["name"], role)] for e in employees
+                  if (e["name"], role) in x]
+        if takers:
+            model.Add(sum(takers) <= 1)
+            unfilled = model.NewBoolVar(f"unfilled_{role}")
+            model.Add(sum(takers) + unfilled >= 1)
+            obj_terms.append(W_UNFILLED * unfilled)
+        else:
+            obj_terms.append(W_UNFILLED)   # constant: nobody can take it
+
+    model.Minimize(sum(obj_terms))
+    solver = cp_model.CpSolver()
+    solver.parameters.max_time_in_seconds = 30.0
+    status = solver.Solve(model)
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        sys.exit(f"❌  Day {day_idx+1}: solver returned {solver.StatusName(status)} — "
+                 f"this should not happen (all constraints on coverage are soft).")
+
+    # ── Extract the day's solution ───────────────────────────────
+    for (name, role), var in x.items():
+        if solver.Value(var):
+            schedule[day_idx][role] = name
+            emp_day_roles[name][day_idx].append(role)
+            weekly_hours[name][w] += role_hours(role)
+
+    for emp in employees:
+        name   = emp["name"]
+        roles_today = emp_day_roles[name][day_idx]
+        native = day_idx not in emp["days_off"]
+        if not native:
+            for r in roles_today:                     # off-day work = OT
+                ot_marks.add((day_idx, name, r))
+        elif len(roles_today) >= 2:
+            for r in roles_today:                     # the PT add-on = OT
+                if role_shift_type[r] == "PT":
+                    ot_marks.add((day_idx, name, r))
+        elif not roles_today:
+            shiftless_days.append((day_idx, name))
+
+    for role in ROLES:
+        if schedule[day_idx][role] is None:
             if role in WEEKEND_CLOSED_ROLES and is_weekend(day_idx):
                 schedule[day_idx][role] = "— Closed"
             else:
@@ -355,96 +519,17 @@ if unassigned_roles:
 else:
     print("   ✓  All roles filled for all 28 days")
 
-# ── Running weekly paid-hours tally per employee (base schedule) ───
-# Used to prioritize OT signups: whoever is further below the 40h/week
-# cap gets first pick of available overtime slots.
-weekly_hours = {emp["name"]: [0.0] * WEEKS for emp in employees}
-for day_idx in range(DAYS):
-    w = day_idx // 7
-    for role, emp_name in schedule[day_idx].items():
-        if emp_name and emp_name not in ("⚠ UNASSIGNED", "— Closed"):
-            weekly_hours[emp_name][w] += role_hours(role)
+if shiftless_days:
+    print(f"  ⚠  {len(shiftless_days)} scheduled-employee day(s) received no shift:")
+    for d, n in shiftless_days[:10]:
+        print(f"     Day {d+1} ({DAY_NAMES[d%7]}) — {n}")
+    if len(shiftless_days) > 10:
+        print(f"     … and {len(shiftless_days)-10} more")
+else:
+    print("   ✓  Every scheduled employee received a shift every working day")
 
-# ═══════════════════════════════════════════════════════════════
-# STEP 3.5 — OVERTIME POST-PROCESSING
-# ═══════════════════════════════════════════════════════════════
-if overtime_signups:
-    print("\n⏰  Processing overtime signups…")
-    ot_filled = 0
-
-    for day_idx in sorted(overtime_signups.keys()):
-        w = day_idx // 7
-        ot_entries   = overtime_signups[day_idx]   # [(name, ot_type), ...]
-        unassigned_today = [r for r in ROLES if schedule[day_idx].get(r) == "⚠ UNASSIGNED"]
-
-        if not unassigned_today:
-            print(f"   Day {day_idx+1} ({DAY_NAMES[day_idx%7]}): all roles filled — OT ignored")
-            continue
-
-        ot_emps      = [(emp_lookup[n], t) for n, t in ot_entries if n in emp_lookup]
-        available_ot = [(e, t) for e, t in ot_emps if e["name"] not in assigned[day_idx]]
-        # Whoever has fewer hours banked this week gets first shot at OT slots
-        available_ot.sort(key=lambda et: weekly_hours[et[0]["name"]][w])
-
-        # Phase 1: direct fill of unassigned roles
-        for ot_emp, ot_type in list(available_ot):
-            if not unassigned_today:
-                break
-            candidates = [(r, ot_cost(ot_emp, r, ot_type)) for r in unassigned_today
-                          if ot_cost(ot_emp, r, ot_type) < INFEASIBLE]
-            if not candidates:
-                continue
-            best_role = min(candidates, key=lambda x: x[1])[0]
-            schedule[day_idx][best_role]        = ot_emp["name"]
-            assigned[day_idx][ot_emp["name"]]   = best_role
-            weekly_hours[ot_emp["name"]][w]    += role_hours(best_role)
-            unassigned_today.remove(best_role)
-            available_ot.remove((ot_emp, ot_type))
-            ot_assignments.add((day_idx, ot_emp["name"]))
-            unassigned_roles[:] = [(d, r) for d, r in unassigned_roles
-                                   if not (d == day_idx and r == best_role)]
-            ot_filled += 1
-
-        # Phase 2: swap to fill remaining unassigned roles
-        ot_names_set = {e["name"] for e, _ in ot_emps}
-        for role_needed in list(unassigned_today):
-            swapped = False
-            available_ot.sort(key=lambda et: weekly_hours[et[0]["name"]][w])
-            for ot_emp, ot_type in list(available_ot):
-                if swapped:
-                    break
-                for assigned_name, assigned_role in list(assigned[day_idx].items()):
-                    if assigned_name in ot_names_set:
-                        continue
-                    if assigned_name not in emp_lookup:
-                        continue
-                    # Can the assigned employee move to role_needed?
-                    # Use their original ot_type for the swap check — the swapped
-                    # employee keeps their shift type so we use role_shift_type directly
-                    if role_shift_type.get(role_needed) != role_shift_type.get(assigned_role):
-                        continue  # can't swap across shift types
-                    if ot_cost(emp_lookup[assigned_name], role_needed, ot_type) >= INFEASIBLE:
-                        continue
-                    # Can the OT employee cover the freed role?
-                    if ot_cost(ot_emp, assigned_role, ot_type) >= INFEASIBLE:
-                        continue
-                    # Execute swap (same shift type on both sides, so hours are
-                    # unchanged for assigned_name — only ot_emp gains hours)
-                    schedule[day_idx][assigned_role]      = ot_emp["name"]
-                    schedule[day_idx][role_needed]        = assigned_name
-                    assigned[day_idx][ot_emp["name"]]     = assigned_role
-                    assigned[day_idx][assigned_name]      = role_needed
-                    weekly_hours[ot_emp["name"]][w]      += role_hours(assigned_role)
-                    unassigned_today.remove(role_needed)
-                    available_ot.remove((ot_emp, ot_type))
-                    ot_assignments.add((day_idx, ot_emp["name"]))
-                    unassigned_roles[:] = [(d, r) for d, r in unassigned_roles
-                                           if not (d == day_idx and r == role_needed)]
-                    ot_filled += 1
-                    swapped = True
-                    break
-
-    print(f"   ✓  OT filled {ot_filled} slot(s) — {len(unassigned_roles)} still unassigned")
+if ot_marks:
+    print(f"   ✓  {len(ot_marks)} overtime shift(s) assigned")
 
 # ═══════════════════════════════════════════════════════════════
 # STEP 4 — WRITE OUTPUT EXCEL
@@ -482,7 +567,7 @@ rv.merge_cells(f"A2:{END_COL}2")
 rv["A2"] = (
     "Auto-generated schedule. GOLD = priority holder. PURPLE = fill-in. LIGHT RED = overtime. "
     "DARK RED ⚠ UNASSIGNED = no capable available employee found — fix in Employee Setup. "
-    "— Closed = role not scheduled on weekends."
+    "— Closed = role not scheduled on weekends. An employee may hold an FT + PT shift the same day (OT)."
 )
 rv["A2"].font = Font(name="Arial", size=8, italic=True, color=C_DARK)
 rv["A2"].fill = fl(C_LAMBER); rv["A2"].alignment = al("left")
@@ -522,7 +607,6 @@ for w in range(WEEKS):
 
 # Role data rows
 rv_row = 5
-rv_role_rows = {}   # role -> excel row (for Schedule by Employee lookups)
 for gi, (gs, ge, glabel, gbg, gacc) in enumerate(ROLE_GROUPS):
     # Group separator
     rv.merge_cells(f"A{rv_row}:{END_COL}{rv_row}")
@@ -538,7 +622,6 @@ for gi, (gs, ge, glabel, gbg, gacc) in enumerate(ROLE_GROUPS):
         role = ROLES[ri]
         bg, acc = role_accent(ri)
         row_bg = C_WHITE if ri % 2 == 0 else C_GRAY2
-        rv_role_rows[role] = rv_row
 
         # Role name
         c = rv.cell(row=rv_row, column=1, value=role)
@@ -564,7 +647,7 @@ for gi, (gs, ge, glabel, gbg, gacc) in enumerate(ROLE_GROUPS):
             elif assigned_emp == "— Closed":
                 cell.fill = fl(C_GRAY2)
                 cell.font = fn(italic=True, color=C_GRAY4, size=8)
-            elif assigned_emp and (day_idx, assigned_emp) in ot_assignments:
+            elif assigned_emp and (day_idx, assigned_emp, role) in ot_marks:
                 cell.fill = fl(C_OT_BG)
                 cell.font = fn(bold=True, color=C_OT_FG, size=9)
             elif assigned_emp and assigned_emp == ph_name:
@@ -595,7 +678,8 @@ ev["A1"].fill = fl(C_NAVY); ev["A1"].alignment = al()
 ev.row_dimensions[1].height = 30
 
 ev.merge_cells(f"A2:{END_COL_EV}2")
-ev["A2"] = "GOLD = priority role. PURPLE = fill-in. LIGHT RED = overtime. RED = day off (OFF/PTO). — = not scheduled."
+ev["A2"] = ("GOLD = priority role. PURPLE = fill-in. LIGHT RED = overtime (off-day shift or FT+PT double). "
+            "RED = day off (OFF/PTO). DARK RED ⚠ NO SHIFT = scheduled to work but no role available. — = not scheduled.")
 ev["A2"].font = Font(name="Arial", size=8, italic=True, color=C_DARK)
 ev["A2"].fill = fl("EFF6FF"); ev["A2"].alignment = al("left")
 ev.row_dimensions[2].height = 16
@@ -632,19 +716,15 @@ for w in range(WEEKS):
         dc.fill = fl(WEEK_COLORS[w]); dc.alignment = al(); dc.border = br(WEEK_COLORS[w])
 
 # Employee rows
-# Build reverse lookup: emp_name x day_idx -> role assigned
-emp_day_role = {emp["name"]: {} for emp in employees}
-for day_idx in range(DAYS):
-    for role, emp_name in schedule[day_idx].items():
-        if emp_name and emp_name not in ("⚠ UNASSIGNED", "— Closed"):
-            emp_day_role[emp_name][day_idx] = role
+shiftless_set = set(shiftless_days)   # (day_idx, name)
 
 ev_row = 5
 for ei, emp in enumerate(employees):
     row_bg = C_WHITE if ei % 2 == 0 else C_GRAY2
     is_ft  = emp["is_ft"]
+    name   = emp["name"]
 
-    c = ev.cell(row=ev_row, column=1, value=emp["name"])
+    c = ev.cell(row=ev_row, column=1, value=name)
     c.font = fn(bold=True, size=9); c.fill = fl(row_bg)
     c.alignment = al("left"); c.border = br()
 
@@ -657,19 +737,24 @@ for ei, emp in enumerate(employees):
 
     for day_idx in range(DAYS):
         col   = 4 + day_idx
-        is_ot = (day_idx, emp["name"]) in ot_assignments
-        if day_idx in emp["days_off"] and not is_ot:
+        roles_today = emp_day_roles[name][day_idx]
+        has_ot = any((day_idx, name, r) in ot_marks for r in roles_today)
+
+        if day_idx in emp["days_off"] and not roles_today:
             val = emp["days_off_type"].get(day_idx, "OFF")
             bg  = C_LRED; fg = C_RED; bold = True
+        elif (day_idx, name) in shiftless_set:
+            val = "⚠ NO SHIFT"
+            bg  = C_DRED; fg = C_WHITE; bold = True
+        elif not roles_today:
+            val = "—"
+            bg  = C_GRAY2; fg = C_GRAY4; bold = False
         else:
-            role = emp_day_role[emp["name"]].get(day_idx, "—")
-            val  = role
-            if is_ot and role != "—":
+            val = "\n+ ".join(roles_today)
+            if has_ot:
                 bg = C_OT_BG; fg = C_OT_FG; bold = True
-            elif role == emp["priority"]:
+            elif roles_today == [emp["priority"]]:
                 bg = "FEF08A"; fg = "78350F"; bold = True
-            elif role == "—":
-                bg = C_GRAY2; fg = C_GRAY4; bold = False
             else:
                 bg = C_LPURP; fg = C_PURPLE; bold = True
 
@@ -677,7 +762,7 @@ for ei, emp in enumerate(employees):
         cell.font = Font(name="Arial", bold=bold, color=fg, size=8)
         cell.fill = fl(bg); cell.alignment = al(); cell.border = br()
 
-    ev.row_dimensions[ev_row].height = 18
+    ev.row_dimensions[ev_row].height = 24
     ev_row += 1
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -713,7 +798,7 @@ for ei, emp in enumerate(employees):
     row_bg = C_WHITE if ei % 2 == 0 else C_GRAY2
     name = emp["name"]
 
-    roles_worked = list(emp_day_role[name].values())
+    roles_worked = [r for d in range(DAYS) for r in emp_day_roles[name][d]]
     ft_count = sum(1 for r in roles_worked if role_shift_type.get(r) == "FT")
     pt_count = sum(1 for r in roles_worked if role_shift_type.get(r) == "PT")
     off_count = len(emp["days_off"])
@@ -762,6 +847,63 @@ if unassigned_roles:
         ss.cell(row=rr, column=1).alignment = al("left")
         ss.row_dimensions[rr].height = 16
 
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# SHEET D: COVERAGE GAPS — scheduled employees who got no shift
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+cg = wb_out.create_sheet("Coverage Gaps")
+cg.sheet_view.showGridLines = False
+cg.column_dimensions["A"].width = 26
+cg.column_dimensions["B"].width = 10
+cg.column_dimensions["C"].width = 8
+cg.column_dimensions["D"].width = 12
+cg.column_dimensions["E"].width = 44
+
+cg.merge_cells("A1:E1")
+cg["A1"] = f"COVERAGE GAPS  ·  {START_DATE} → {END_DATE}"
+cg["A1"].font = Font(name="Arial", bold=True, size=13, color=C_WHITE)
+cg["A1"].fill = fl(C_NAVY); cg["A1"].alignment = al()
+cg.row_dimensions[1].height = 28
+
+cg.merge_cells("A2:E2")
+cg["A2"] = ("Employees who were scheduled to work (not OFF/PTO) but received no role that day. "
+            "The generator avoids this whenever possible — rows here mean no feasible role remained.")
+cg["A2"].font = Font(name="Arial", size=8, italic=True, color=C_DARK)
+cg["A2"].fill = fl(C_LAMBER); cg["A2"].alignment = al("left")
+cg.row_dimensions[2].height = 16
+
+cg.merge_cells("A3:E3")
+cg.cell(row=3, column=1,
+    value=("✓ No gaps — every scheduled employee received a shift" if not shiftless_days
+           else f"⚠  {len(shiftless_days)} employee-day(s) with no shift"))
+c = cg.cell(row=3, column=1)
+c.font = fn(bold=True, size=10, color=C_WHITE)
+c.fill = fl(C_GREEN if not shiftless_days else C_RED)
+c.alignment = al()
+cg.row_dimensions[3].height = 22
+
+if shiftless_days:
+    for ci, h in enumerate(["Employee","Day","Week","Date","Roles They Can Fill"], 1):
+        c = cg.cell(row=4, column=ci, value=h)
+        c.font = fn(bold=True, color=C_WHITE, size=9)
+        c.fill = fl(C_RED); c.alignment = al(); c.border = br(C_RED)
+    cg.row_dimensions[4].height = 18
+
+    for i, (d, name) in enumerate(sorted(shiftless_days, key=lambda t: (t[0], t[1]))):
+        rr = 5 + i
+        emp = emp_lookup[name]
+        reachable = set(emp["capable"])
+        for role, names in role_backups.items():
+            if name in names:
+                reachable.add(role)
+        vals = [name, f"Day {d+1} ({DAY_NAMES[d%7]})", f"W{d//7+1}",
+                day_date(d).strftime("%m/%d"), ", ".join(sorted(reachable)) or "— none —"]
+        for ci, v in enumerate(vals, 1):
+            c = cg.cell(row=rr, column=ci, value=v)
+            c.font = fn(size=9, color=C_RED if ci == 1 else C_BLACK)
+            c.fill = fl(C_LRED if ci == 1 else (C_WHITE if i % 2 == 0 else C_GRAY2))
+            c.alignment = al("left"); c.border = br()
+        cg.row_dimensions[rr].height = 16
+
 wb_out.save(out_path)
 print(f"\n✅  Done! Saved: {out_path}")
-print(f"   Sheets: Schedule by Role | Schedule by Employee | Summary & Stats")
+print(f"   Sheets: Schedule by Role | Schedule by Employee | Summary & Stats | Coverage Gaps")
